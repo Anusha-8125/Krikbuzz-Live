@@ -15,6 +15,9 @@ app.use(cors({ origin: origins, credentials: true }));
 app.use(express.json({ limit: '32kb' }));
 const io = new Server(httpServer, { cors: { origin: origins, credentials: true } });
 const JWT_SECRET = process.env.JWT_SECRET;
+if (process.env.NODE_ENV === 'production' && (!JWT_SECRET || JWT_SECRET.length < 32)) {
+  throw new Error('JWT_SECRET must be set to a random value of at least 32 characters in production.');
+}
 if (!JWT_SECRET || JWT_SECRET.length < 32) console.warn('WARNING: Set JWT_SECRET to a random value of at least 32 characters.');
 const secret = JWT_SECRET || 'local-development-secret-change-this-32';
 
@@ -65,16 +68,37 @@ app.get('/api/matches/:id/balls', asyncRoute(async (req, res) => {
   res.json(result.rows);
 }));
 
+app.get('/api/matches/:id/chat', asyncRoute(async (req, res) => {
+  const match = await pool.query('SELECT id FROM matches WHERE id=$1', [req.params.id]);
+  if (!match.rowCount) return res.status(404).json({ error: 'Match not found' });
+  const result = await pool.query(
+    'SELECT id,name,message,created_at FROM chat_messages WHERE match_id=$1 ORDER BY id DESC LIMIT 30',
+    [req.params.id]
+  );
+  res.json(result.rows.reverse());
+}));
+
 app.post('/api/matches/:id/predictions', auth, asyncRoute(async (req, res) => {
   const bucket = req.body.bucket;
   if (!['0-5', '6-10', '11+'].includes(bucket)) return res.status(400).json({ error: 'Choose 0-5, 6-10 or 11+.' });
-  const matchResult = await pool.query('SELECT id,legal_balls,status FROM matches WHERE id=$1', [req.params.id]);
-  const match = matchResult.rows[0];
-  if (!match) return res.status(404).json({ error: 'Match not found' });
-  if (match.status !== 'LIVE' || match.legal_balls % 6 !== 0) return res.status(409).json({ error: 'Predictions are open only at the start of an over.' });
-  const overNumber = Math.floor(match.legal_balls / 6);
-  const result = await pool.query('INSERT INTO predictions(user_id,match_id,over_number,bucket) VALUES($1,$2,$3,$4) RETURNING *', [req.user.id, req.params.id, overNumber, bucket]);
-  res.status(201).json(result.rows[0]);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const matchResult = await client.query('SELECT id,legal_balls,status FROM matches WHERE id=$1 FOR UPDATE', [req.params.id]);
+    const match = matchResult.rows[0];
+    if (!match) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Match not found' }); }
+    if (match.status !== 'LIVE' || match.legal_balls % 6 !== 0) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: 'Predictions are open only at the start of an over.' });
+    }
+    const overNumber = Math.floor(match.legal_balls / 6);
+    const result = await client.query('INSERT INTO predictions(user_id,match_id,over_number,bucket) VALUES($1,$2,$3,$4) RETURNING *', [req.user.id, req.params.id, overNumber, bucket]);
+    await client.query('COMMIT');
+    res.status(201).json(result.rows[0]);
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
 }));
 
 app.get('/api/matches/:id/leaderboard', asyncRoute(async (req, res) => {
@@ -131,7 +155,9 @@ async function simulateBall(matchId) {
     const insert = await client.query(`INSERT INTO balls(match_id,seq,over_number,ball_number,runs,wicket,commentary)
       VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`, [matchId, seq, overNumber, ballNumber, runs, wicket, `${runs} run${runs === 1 ? '' : 's'}${wicket ? ' and a wicket' : ''}.`]);
     savedBall = insert.rows[0];
-    const update = await client.query(`UPDATE matches SET runs=runs+$1,wickets=wickets+$2,legal_balls=$3,current_over=$4 WHERE id=$5 RETURNING *`, [runs, wicket ? 1 : 0, legalBalls, Math.floor(legalBalls / 6), matchId]);
+    const nextWickets = Math.min(10, match.wickets + (wicket ? 1 : 0));
+    const nextStatus = legalBalls >= 120 || nextWickets >= 10 ? 'COMPLETED' : 'LIVE';
+    const update = await client.query(`UPDATE matches SET runs=runs+$1,wickets=$2,legal_balls=$3,current_over=$4,status=$5 WHERE id=$6 RETURNING *`, [runs, nextWickets, legalBalls, Math.floor(legalBalls / 6), nextStatus, matchId]);
     updatedMatch = update.rows[0];
     // Settle predictions when six legal deliveries complete the over.
     if (legalBalls % 6 === 0) {
